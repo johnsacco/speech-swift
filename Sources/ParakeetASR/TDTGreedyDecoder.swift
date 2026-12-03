@@ -24,9 +24,11 @@ private class ReusableFeatureProvider: MLFeatureProvider {
 /// Greedy decoder for Token-and-Duration Transducer (TDT) models.
 ///
 /// TDT extends standard transducers with a duration prediction head.
-/// When a non-blank token is emitted, the duration head predicts how many
-/// encoder frames to advance (from `durationBins`), enabling variable-rate
-/// alignment between audio and text.
+/// Every joint step also predicts how many encoder frames to advance (from
+/// `durationBins`), enabling variable-rate alignment between audio and text.
+/// A token with duration 0 stays on its frame, so the next token can come from
+/// the same frame; a blank always advances at least one frame (NeMo's TDT rule,
+/// ported from soniqo/speech-swift e53d4b4).
 ///
 /// Standard greedy decoding: starts with blank token to initialize the LSTM,
 /// then runs the encoder-joint-decoder loop. The v3 multilingual model handles
@@ -35,6 +37,11 @@ struct TDTGreedyDecoder {
     let config: ParakeetConfig
     let decoder: MLModel
     let joint: MLModel
+    /// Vocabulary-owned classification of transcript text versus model-control tokens.
+    let vocabulary: ParakeetVocabulary
+
+    /// Tokens allowed on one encoder frame before the decoder must advance (NeMo `max_symbols`).
+    private let maxSymbolsPerFrame = 10
 
     /// Decode encoded audio representations into token IDs with per-token log-probabilities.
     ///
@@ -81,15 +88,16 @@ struct TDTGreedyDecoder {
         decoderProvider.update("h", hState)
         decoderProvider.update("c", cState)
 
-        // Special tokens (0..273) are filtered from output — they include
-        // language tags, speaker tags, control tokens from SentencePiece training.
-        // Text tokens start at index 274.
-        let firstTextTokenId = 274
-
         var t = 0
+        var loadedFrame = -1
+        var symbolsOnFrame = 0
         while t < encodedLength {
-            // Extract encoder frame at position t (mutates encSlice data in-place)
-            copyEncoderFrame(from: encoded, at: t, to: encSlice)
+            if t != loadedFrame {
+                // Extract encoder frame at position t (mutates encSlice data in-place)
+                copyEncoderFrame(from: encoded, at: t, to: encSlice)
+                loadedFrame = t
+                symbolsOnFrame = 0
+            }
 
             // Joint network: (encoder_slice, decoder_output) → (token_logits, duration_logits)
             let jointOut = try joint.prediction(from: jointProvider)
@@ -98,20 +106,24 @@ struct TDTGreedyDecoder {
             let durationLogits = jointOut.featureValue(for: "duration_logits")!.multiArrayValue!
 
             let tokenId = argmax(tokenLogits, count: config.vocabSize + 1, floatBuf: argmaxBuf)
+            let durationIdx = argmax(durationLogits, count: config.numDurationBins, floatBuf: nil)
+            let duration = config.durationBins[durationIdx]
 
             if tokenId == config.blankTokenId {
-                t += 1
+                t += max(duration, 1)
             } else {
-                if tokenId >= firstTextTokenId {
+                // Keep model-control emissions out of the transcript, but still feed them into
+                // the decoder state below. Token ordering is not a valid classifier: plain digit
+                // tokens 0...9 occupy IDs 234...243 between special-token ranges (soniqo 9fafd7b).
+                if vocabulary.isTextToken(tokenId) {
                     tokens.append(tokenId)
                     // Compute log-softmax: log_prob = logit[id] - log(sum(exp(logits)))
                     let logProb = logSoftmax(tokenLogits, tokenId: tokenId, count: config.vocabSize + 1, floatBuf: argmaxBuf)
                     tokenLogProbs.append(logProb)
                 }
 
-                let durationIdx = argmax(durationLogits, count: config.numDurationBins, floatBuf: nil)
-                let duration = config.durationBins[durationIdx]
-                t += max(duration, 1)
+                symbolsOnFrame += 1
+                t += duration == 0 && symbolsOnFrame >= maxSymbolsPerFrame ? 1 : duration
 
                 // Update decoder state with the emitted token
                 tokenPtr.pointee = Int32(tokenId)

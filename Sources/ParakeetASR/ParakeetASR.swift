@@ -97,7 +97,7 @@ public class ParakeetASRModel {
         let encodedLength = encodedLengthArray[0].intValue
 
         // Step 3: TDT greedy decode
-        let tdtDecoder = TDTGreedyDecoder(config: config, decoder: decoder!, joint: joint!)
+        let tdtDecoder = TDTGreedyDecoder(config: config, decoder: decoder!, joint: joint!, vocabulary: vocabulary)
         let tDec0 = CFAbsoluteTimeGetCurrent()
         let (tokenIds, tokenLogProbs, confidence) = try tdtDecoder.decode(encoded: encoded, encodedLength: encodedLength)
         let tDec1 = CFAbsoluteTimeGetCurrent()
